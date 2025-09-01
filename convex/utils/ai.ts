@@ -158,7 +158,7 @@ export async function INTERNAL_callAIWithOptimalModel<T>(options: {
           id: generationId,
           name: generationName || `AI Generation: ${componentName}`,
           provider: "openai",
-          model: "gpt-5",
+          model: "gpt-5-2025-08-07",
           messages: [
             { role: "system", content: systemMessage },
             { role: "user", content: prompt },
@@ -307,7 +307,7 @@ export async function INTERNAL_callAIWithOptimalModel<T>(options: {
         claimId,
         componentName || "ai_call",
         {
-          model: "gpt-5",
+          model: "gpt-5-2025-08-07",
           promptLength: prompt.length,
           generationId,
         },
