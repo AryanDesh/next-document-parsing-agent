@@ -5,6 +5,7 @@ import { lookup } from "mime-types";
 import OpenAI from "openai";
 import { internalAction } from "./_generated/server";
 import { RETRY_CONFIGS, withRetry } from "./utils/retry";
+import { internal } from "./_generated/api";
 
 interface ProcessedDocument {
   extractedText: string;
@@ -42,7 +43,9 @@ export const processDocumentContent = internalAction({
       }
 
       const fileData = await response.arrayBuffer();
-      const format = args.documentFormat.toLowerCase();
+      
+      // Convert MIME type to file extension if needed
+      const format = normalizeFileFormat(args.documentFormat, args.fileName);
 
       // Validate LlamaParse support
       if (!isLlamaParseSupported(format)) {
@@ -82,6 +85,51 @@ const supportedLlamaParseFormats = [
   "bmp",
   "heic",
 ];
+
+// MIME type to file extension mapping
+const mimeTypeToExtension: Record<string, string> = {
+  "application/pdf": "pdf",
+  "application/msword": "doc",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+  "application/vnd.ms-excel": "xls",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+  "text/plain": "txt",
+  "image/jpeg": "jpg",
+  "image/jpg": "jpg",
+  "image/png": "png",
+  "image/gif": "gif",
+  "image/tiff": "tiff",
+  "image/bmp": "bmp",
+  "image/heic": "heic",
+};
+
+/**
+ * Normalize file format from MIME type or file extension
+ */
+function normalizeFileFormat(documentFormat: string, fileName: string): string {
+  // If it's a MIME type, convert to extension
+  if (documentFormat.includes("/")) {
+    const extension = mimeTypeToExtension[documentFormat.toLowerCase()];
+    if (extension) {
+      return extension;
+    }
+  }
+  
+  // If it's already an extension, use it
+  if (!documentFormat.includes("/")) {
+    return documentFormat.toLowerCase();
+  }
+  
+  // Fallback: extract extension from filename
+  const fileExtension = fileName.split('.').pop()?.toLowerCase();
+  if (fileExtension) {
+    return fileExtension;
+  }
+  
+  // Last resort: return the original format
+  return documentFormat.toLowerCase();
+}
+
 /**
  * Check if file format is supported by LlamaParse
  */
@@ -257,5 +305,160 @@ export const generateEmbeddingAction = internalAction({
         throw error;
       }
     }, RETRY_CONFIGS.API_CALL);
+  },
+});
+
+// HTTP wrapper function that excludes Maxim observability
+export const processDocumentHttp = internalAction({
+  args: {
+    documentId: v.id("documents"),
+  },
+  handler: async (ctx, args) => {
+    try {
+      // Get document details
+      const document = await ctx.runQuery(internal.documents.getDocument, {
+        documentId: args.documentId,
+      });
+
+      if (!document) {
+        throw new Error("Document not found");
+      }
+
+      console.log(`Processing document: ${document.fileName}`);
+
+      // Process document content (without Maxim tracing)
+      const processedDoc = await ctx.runAction(internal.documentProcessor.processDocumentContent, {
+        documentId: args.documentId,
+        storageId: document.storageId,
+        documentFormat: document.documentFormat,
+        fileName: document.fileName,
+      });
+
+      // Update document with extracted text
+      await ctx.runMutation(internal.documents.updateDocumentText, {
+        documentId: args.documentId,
+        extractedText: processedDoc.extractedText,
+      });
+
+      // Generate embeddings (without Maxim tracing)
+      await ctx.runAction(internal.documentProcessor.generateEmbeddingsHttp, {
+        documentId: args.documentId,
+        text: processedDoc.extractedText,
+      });
+
+      console.log(`Document processing completed: ${document.fileName}`);
+    } catch (error) {
+      console.error(`Document processing failed for ${args.documentId}:`, error);
+      throw error;
+    }
+  },
+});
+
+// HTTP version of generateEmbeddings without Maxim tracing
+export const generateEmbeddingsHttp = internalAction({
+  args: {
+    documentId: v.id("documents"),
+    text: v.string(),
+  },
+  handler: async (ctx, args) => {
+    try {
+      const document = await ctx.runQuery(internal.documents.getDocument, {
+        documentId: args.documentId,
+      });
+
+      if (!document) {
+        throw new Error("Document not found");
+      }
+
+      // Update embedding status to processing
+      await ctx.runMutation(internal.documents.updateEmbeddingProgress, {
+        documentId: args.documentId,
+        processedChunks: 0,
+        totalChunks: 0,
+        status: "processing",
+      });
+
+      // Chunk the text
+      const chunks = await ctx.runAction(internal.documents.chunkTextAction, {
+        text: args.text,
+      });
+
+      console.log(`Generated ${chunks.length} chunks for document ${document.fileName}`);
+
+      // Update total chunks count
+      await ctx.runMutation(internal.documents.updateEmbeddingProgress, {
+        documentId: args.documentId,
+        processedChunks: 0,
+        totalChunks: chunks.length,
+        status: "processing",
+      });
+
+      // Process chunks in batches
+      const BATCH_SIZE = 10;
+      let processedCount = 0;
+
+      for (let i = 0; i < chunks.length; i += BATCH_SIZE) {
+        const batch = chunks.slice(i, i + BATCH_SIZE);
+        
+        await Promise.all(
+          batch.map(async (chunk) => {
+            try {
+              // Generate embedding for chunk
+              const embedding = await ctx.runAction(internal.documentProcessor.generateEmbeddingAction, {
+                text: chunk.content,
+              });
+
+              // Store chunk with embedding
+              await ctx.runMutation(internal.documents.insertChunk, {
+                documentId: args.documentId,
+                userId: document.userId,
+                claimId: document.claimId,
+                content: chunk.content,
+                embedding,
+                chunkIndex: chunk.chunkIndex,
+                startIndex: chunk.startIndex,
+                endIndex: chunk.endIndex,
+              });
+
+              processedCount++;
+            } catch (error) {
+              console.error(`Failed to process chunk ${chunk.chunkIndex}:`, error);
+              throw error;
+            }
+          })
+        );
+
+        // Update progress
+        await ctx.runMutation(internal.documents.updateEmbeddingProgress, {
+          documentId: args.documentId,
+          processedChunks: processedCount,
+          totalChunks: chunks.length,
+          status: "processing",
+        });
+      }
+
+      // Mark as completed
+      await ctx.runMutation(internal.documents.updateEmbeddingProgress, {
+        documentId: args.documentId,
+        processedChunks: processedCount,
+        totalChunks: chunks.length,
+        status: "completed",
+      });
+
+      console.log(`Embedding generation completed for document ${document.fileName}`);
+    } catch (error) {
+      console.error(`Embedding generation failed for ${args.documentId}:`, error);
+      
+      // Mark as failed
+      await ctx.runMutation(internal.documents.updateEmbeddingProgress, {
+        documentId: args.documentId,
+        processedChunks: 0,
+        totalChunks: 0,
+        status: "failed",
+        error: error instanceof Error ? error.message : "Unknown error",
+      });
+      
+      throw error;
+    }
   },
 });
