@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { fetchMutation } from "convex/nextjs";
+import { fetchMutation, fetchQuery } from "convex/nextjs";
 import { api } from "../../../../../convex/_generated/api";
-import { Id } from "../../../../../convex/_generated/dataModel";
 import { requireAdminAuth } from "../../../../lib/auth";
 
 // Supported file types for LlamaParse
@@ -42,12 +41,24 @@ export async function POST(request: NextRequest) {
     // Parse FormData for file uploads
     const formData = await request.formData();
     
-    const targetUserId = formData.get("targetUserId") as string;
+    const targetUserEmail = formData.get("targetUserEmail") as string;
 
-    if (!targetUserId) {
+    if (!targetUserEmail) {
       return NextResponse.json(
-        { error: "Target user ID is required" },
+        { error: "Target user email is required" },
         { status: 400 }
+      );
+    }
+
+    // Find the user by email
+    const targetUser = await fetchQuery(api.users.getUserByEmail, { 
+      email: targetUserEmail 
+    });
+
+    if (!targetUser) {
+      return NextResponse.json(
+        { error: `User not found with email: ${targetUserEmail}` },
+        { status: 404 }
       );
     }
 
@@ -104,14 +115,19 @@ export async function POST(request: NextRequest) {
 
     // Save policy documents using the new public function with userId
     const result = await fetchMutation(api.documents.savePolicyDocumentsWithUserId, {
-      targetUserId: targetUserId as Id<"users">,
+      targetUserId: targetUser._id,
       documents: uploadedDocuments,
     });
 
     return NextResponse.json({ 
       success: true, 
       documentIds: result.documentIds,
-      filesUploaded: files.length
+      filesUploaded: files.length,
+      targetUser: {
+        email: targetUser.email,
+        name: targetUser.name,
+        id: targetUser._id
+      }
     });
   } catch (error) {
     console.error("Policy upload error:", error);
