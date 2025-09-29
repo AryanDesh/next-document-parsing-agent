@@ -47,6 +47,86 @@ export const generatePolicyUploadUrl = mutation({
   },
 });
 
+// Public versions for API routes (authentication handled in Next.js)
+export const generateUploadUrlPublic = mutation({
+  args: {},
+  returns: v.string(),
+  handler: async (ctx) => {
+    return await ctx.storage.generateUploadUrl();
+  },
+});
+
+export const generatePolicyUploadUrlPublic = mutation({
+  args: {},
+  returns: v.string(),
+  handler: async (ctx) => {
+    return await ctx.storage.generateUploadUrl();
+  },
+});
+
+// Public function for API routes (accepts userId directly)
+export const saveDocumentsWithUserId = mutation({
+  args: {
+    documents: v.array(
+      v.object({
+        claimId: v.optional(v.id("claims")), // Optional for policy documents
+        fileName: v.string(),
+        fileType: v.union(v.literal("claim"), v.literal("policy")),
+        storageId: v.id("_storage"),
+        documentFormat: v.string(), // Only LlamaParse supported formats
+        fileSize: v.optional(v.number()),
+        contentType: v.optional(v.string()),
+      }),
+    ),
+    userId: v.id("users"),
+  },
+  returns: v.object({
+    documentIds: v.array(v.id("documents")),
+  }),
+  handler: async (ctx, args) => {
+    // Verify claim ownership if claimId is provided
+    if (args.documents.some((doc) => doc.claimId)) {
+      const claimIds = Array.from(
+        new Set(args.documents.map((doc) => doc.claimId)),
+      ).filter((id) => id !== null && id !== undefined);
+
+      const claims = (
+        await Promise.all(claimIds.map((claimId) => ctx.db.get(claimId)))
+      ).filter((c) => c !== null);
+
+      if (claims.some((claim) => claim.userId !== args.userId)) {
+        throw new Error("Claim not found or access denied");
+      }
+    }
+
+    const documentIds = await Promise.all(
+      args.documents.map(
+        async (doc) =>
+          await ctx.db.insert("documents", {
+            claimId: doc.claimId,
+            userId: args.userId,
+            fileName: doc.fileName,
+            fileType: doc.fileType,
+            storageId: doc.storageId,
+            documentFormat: doc.documentFormat,
+            uploadedAt: Date.now(),
+            fileSize: doc.fileSize,
+            contentType: doc.contentType,
+          }),
+      ),
+    );
+
+    // Schedule document processing (with Maxim tracing)
+    await ctx.scheduler.runAfter(0, internal.documents.processDocuments, {
+      documentIds,
+    });
+
+    return {
+      documentIds,
+    };
+  },
+});
+
 export const saveDocuments = mutation({
   args: {
     documents: v.array(
@@ -321,6 +401,69 @@ export const cleanupFailedUpload = internalMutation({
       throw error;
     }
     return null;
+  },
+});
+
+// Public function for API routes (accepts userId directly)
+export const savePolicyDocumentsWithUserId = mutation({
+  args: {
+    targetUserId: v.id("users"),
+    documents: v.array(
+      v.object({
+        fileName: v.string(),
+        storageId: v.id("_storage"),
+        documentFormat: v.string(),
+        fileSize: v.optional(v.number()),
+        contentType: v.optional(v.string()),
+      }),
+    ),
+  },
+  returns: v.object({
+    documentIds: v.array(v.id("documents")),
+  }),
+  handler: async (ctx, args) => {
+    try {
+      const documentIds = await Promise.all(
+        args.documents.map(
+          async (doc): Promise<Id<"documents">> =>
+            await ctx.db.insert("documents", {
+              claimId: undefined, // Policy documents don't belong to claims
+              userId: args.targetUserId,
+              fileName: doc.fileName,
+              fileType: "policy",
+              storageId: doc.storageId,
+              documentFormat: doc.documentFormat,
+              uploadedAt: Date.now(),
+              fileSize: doc.fileSize,
+              contentType: doc.contentType,
+            }),
+        ),
+      );
+
+      // Schedule document processing for policy documents (with Maxim tracing)
+      await ctx.scheduler.runAfter(0, internal.documents.processDocuments, {
+        documentIds,
+      });
+
+      return {
+        documentIds,
+      };
+    } catch (error) {
+      // Clean up the uploaded file on any error
+      await Promise.all(
+        args.documents.map(
+          async (doc) =>
+            await ctx.runMutation(internal.documents.cleanupFailedUpload, {
+              storageId: doc.storageId,
+            }),
+        ),
+      );
+      const errorMessage =
+        error instanceof Error
+          ? error.message
+          : "Failed to save policy document";
+      throw new Error(errorMessage);
+    }
   },
 });
 
