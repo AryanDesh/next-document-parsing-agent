@@ -42,12 +42,9 @@ export async function POST(request: NextRequest) {
 
     if (result.tokens) {
       // Handle tokens object structure
-      authToken = result.tokens.token || result.tokens.accessToken || result.tokens.authToken;
+      authToken = result.tokens.token;
       refreshToken = result.tokens.refreshToken;
-    } else if (result.token) {
-      // Handle direct token property
-      authToken = result.token;
-    } else if (result.redirect) {
+    }else if (result.redirect) {
       // Handle redirect-based auth (might contain tokens in URL)
       throw new Error("Redirect-based auth not supported in API mode");
     }
@@ -60,8 +57,6 @@ export async function POST(request: NextRequest) {
       success: true, 
       authToken: authToken,
       refreshToken: refreshToken,
-      user: result.user,
-      // Include the full result for debugging (remove in production)
       debug: result
     });
   } catch (error) {
