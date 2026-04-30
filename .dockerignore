@@ -1,0 +1,13 @@
+node_modules
+.next
+.git
+.gitignore
+.env*
+*.md
+fly/
+env/
+.cursor/
+.vercel
+.DS_Store
+*.pem
+npm-debug.log*
